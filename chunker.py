@@ -30,6 +30,116 @@ LATIN_SENTENCE_END = ".!?;:"
 # dense, so the floor is low on purpose.
 MIN_CHUNK_CHARS = 20
 
+# --- Structural headings ---------------------------------------------------
+# 第1条 / 第１条 / 第一条 / 第3条の2 all appear in Japanese regulations.
+_NUM = r"[0-9０-９一二三四五六七八九十百]"
+_ARTICLE_RE = re.compile(
+    rf"^\s*(第\s*{_NUM}+\s*条(?:\s*の\s*{_NUM}+)?)\s*[.．、:：]?\s*(.*)$"
+)
+# 章 / 節 / 編 group articles together; they become context, not chunks.
+_CHAPTER_RE = re.compile(rf"^\s*(第\s*{_NUM}+\s*[章節編])\s*[.．、:：]?\s*(.*)$")
+_MD_RE = re.compile(r"^\s*(#{1,6})\s+(.+?)\s*$")
+
+
+@dataclass
+class Section:
+    """One structural unit of a document: an article, or a markdown section."""
+
+    title: str  # 第1条 目的
+    context: str  # 第2章 総則
+    body: str
+    offset: int  # character offset in the joined document, for page lookup
+
+    def as_text(self) -> str:
+        """Text handed to the embedding model. The heading is included on
+        purpose: 「十日間付与される」 is ambiguous alone, but not under
+        「第8条 年次有給休暇」."""
+        parts = [p for p in (self.context, self.title, self.body) if p]
+        return "\n".join(parts)
+
+    def label(self) -> str:
+        return " / ".join(p for p in (self.context, self.title) if p)
+
+
+def detect_structure(text: str) -> str | None:
+    """Return which heading style this document uses, if any.
+
+    Two headings are required so that a stray 第1条 quoted inside prose does
+    not turn an unstructured document into a badly sectioned one. Chapter
+    lines count, which covers a short regulation holding a single article.
+    """
+    lines = text.split("\n")
+    articles = sum(1 for line in lines if _ARTICLE_RE.match(line))
+    chapters = sum(
+        1
+        for line in lines
+        if _CHAPTER_RE.match(line) and not _ARTICLE_RE.match(line)
+    )
+    if articles >= 2 or (articles >= 1 and chapters >= 1):
+        return "article"
+    if sum(1 for line in lines if _MD_RE.match(line)) >= 2:
+        return "markdown"
+    return None
+
+
+def split_sections(text: str, style: str) -> list[Section]:
+    """Cut a document at its headings. Text before the first heading is kept
+    as a preamble section so nothing is silently dropped."""
+    sections: list[Section] = []
+    context = ""
+    title = ""
+    body: list[str] = []
+    start = 0
+    offset = 0
+
+    def flush() -> None:
+        content = "\n".join(body).strip()
+        if title or content:
+            sections.append(Section(title, context, content, start))
+
+    for line in text.split("\n"):
+        line_length = len(line) + 1
+        stripped = line.strip()
+
+        if style == "article":
+            chapter = _CHAPTER_RE.match(stripped)
+            if chapter and not _ARTICLE_RE.match(stripped):
+                flush()
+                body, title, start = [], "", offset + line_length
+                context = " ".join(p for p in chapter.groups() if p).strip()
+                offset += line_length
+                continue
+
+            article = _ARTICLE_RE.match(stripped)
+            if article:
+                flush()
+                title = " ".join(p for p in article.groups() if p).strip()
+                body, start = [], offset
+                offset += line_length
+                continue
+        else:
+            heading = _MD_RE.match(stripped)
+            if heading:
+                level, text_part = heading.groups()
+                if len(level) <= 2:
+                    # Top-level headings act as breadcrumbs for what follows
+                    flush()
+                    context = text_part.strip()
+                    body, title, start = [], "", offset + line_length
+                    offset += line_length
+                    continue
+                flush()
+                title = text_part.strip()
+                body, start = [], offset
+                offset += line_length
+                continue
+
+        body.append(line)
+        offset += line_length
+
+    flush()
+    return [s for s in sections if s.as_text().strip()]
+
 
 @dataclass
 class Chunk:
@@ -37,10 +147,22 @@ class Chunk:
     source: str
     page: int | None
     text: str
+    # Path relative to the documents directory. Unlike `source` (a bare file
+    # name) this is unique, so two files called invoice.pdf in different
+    # folders do not collide. Defaults to "" so older indexes still load.
+    key: str = ""
+    # Structural heading this chunk came from, e.g. "第2章 総則 / 第1条 目的".
+    # Empty when the document had no detectable structure.
+    section: str = ""
 
     def label(self) -> str:
         """Short human-readable origin, used in the prompt and in citations."""
-        return f"{self.source} p.{self.page}" if self.page else self.source
+        parts = [self.source]
+        if self.page:
+            parts.append(f"p.{self.page}")
+        if self.section:
+            parts.append(self.section)
+        return " ".join(parts)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -173,9 +295,69 @@ def split_text(text: str, chunk_size: int, overlap: int) -> list[str]:
 
 
 def chunk_documents(
-    documents: Iterable[RawDocument], chunk_size: int, overlap: int
+    documents: Iterable[RawDocument],
+    chunk_size: int,
+    overlap: int,
+    key: str = "",
 ) -> list[Chunk]:
-    chunks: list[Chunk] = []
+    """Chunk one file. Uses its heading structure when it has one, and falls
+    back to size-based splitting when it does not. Ids are local to this
+    call; the caller renumbers them when merging several files."""
+    documents = list(documents)
+    if not documents:
+        return []
+
+    # Join the pages so an article spanning a page break stays one section,
+    # while remembering where each page started so citations stay accurate.
+    joined = "\n".join(d.text for d in documents)
+    page_starts: list[tuple[int, int | None]] = []
+    offset = 0
+    for document in documents:
+        page_starts.append((offset, document.page))
+        offset += len(document.text) + 1
+
+    def page_at(position: int) -> int | None:
+        page = page_starts[0][1]
+        for start, candidate in page_starts:
+            if start > position:
+                break
+            page = candidate
+        return page
+
+    style = detect_structure(joined)
+    source = documents[0].source
+
+    if style:
+        chunks: list[Chunk] = []
+        for section in split_sections(joined, style):
+            page = page_at(section.offset)
+            text = section.as_text()
+            if len(text) <= chunk_size:
+                pieces = [text]
+            else:
+                # An oversized article is split further, but every piece keeps
+                # the heading so it stays interpretable on its own.
+                heading = " ".join(p for p in (section.context, section.title) if p)
+                pieces = [
+                    f"{heading}\n{piece}" if heading else piece
+                    for piece in split_text(section.body, chunk_size, overlap)
+                ]
+            for piece in pieces:
+                chunks.append(
+                    Chunk(
+                        id=len(chunks),
+                        source=source,
+                        page=page,
+                        text=piece,
+                        key=key,
+                        section=section.label(),
+                    )
+                )
+        if chunks:
+            return chunks
+
+    # No structure detected: original size-based behaviour, page by page
+    chunks = []
     for document in documents:
         for piece in split_text(document.text, chunk_size, overlap):
             chunks.append(
@@ -184,6 +366,7 @@ def chunk_documents(
                     source=document.source,
                     page=document.page,
                     text=piece,
+                    key=key,
                 )
             )
     return chunks
