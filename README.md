@@ -18,11 +18,31 @@ Drop your files in `./documents/` (`.pdf`, `.docx`, `.txt`, `.md`).
 
 ```bash
 python main.py ingest --preview      # build the index, show sample chunks
+python main.py ingest                # re-run after adding files (incremental)
+python main.py ingest --rebuild      # force re-embedding of everything
 python main.py info                  # inspect what was indexed
 python main.py search "your question"  # retrieval only — debug here first
 python main.py ask "your question"
 python main.py chat
 ```
+
+## Adding documents
+
+Drop the file in `documents/` and re-run `python main.py ingest`. Always
+pass the **directory**, never a single file — ingest rewrites the whole
+index, so pointing it at one file would discard everything else.
+
+Each file is hashed, and only new or modified files are re-embedded.
+Deleted files are dropped from the index automatically. The run reports
+what it did:
+
+```
+12 file(s) unchanged, 1 to embed, 0 removed
+```
+
+Everything is re-embedded regardless when the embedding model, chunk size,
+or chunk overlap changes — old vectors are not comparable with new ones.
+Ingest detects this and says so.
 
 ## Configuration
 
@@ -56,12 +76,25 @@ export RAG_EMBED_URL=http://192.168.1.50:8080/v1/embeddings
 
 The loader, chunker and keyword matcher all handle Japanese:
 
-- sentences split on `。！？` with no whitespace, keeping `「…」` attached
-- hard-wrapped lines from Japanese PDFs are rejoined
-- no spaces are inserted when reassembling sentences
-- chunk overlap restarts at a sentence boundary
-- keyword matching uses character bigrams, since `\w+` would swallow a whole
-  clause as a single token and never match
+- **Structural chunking.** Documents using `第1条` / `第１条` / `第一条`
+  headings are cut one chunk per article, not by character count. `第◯章`
+  and `第◯節` become breadcrumbs, so a chunk is labelled
+  `第2章 休暇 / 第8条 年次有給休暇`. Markdown headings work the same way.
+  Detection is automatic; documents with no headings fall back to
+  size-based splitting.
+- The heading is included in the embedded text, because 「十日間付与される」
+  is ambiguous on its own but not under 「第8条 年次有給休暇」.
+- Articles spanning a PDF page break stay in one chunk.
+- An article longer than `RAG_CHUNK_SIZE` is split further, with the heading
+  repeated on every piece.
+- Hard-wrapped lines from Japanese PDFs are rejoined, but never across a
+  heading or a list marker.
+- Sentences split on `。！？` with no whitespace, keeping `「…」` attached.
+- Keyword matching uses character bigrams, since `\w+` would swallow a whole
+  clause as a single token and never match.
+
+A chunk's origin appears in citations as
+`就業規則.pdf p.3 第2章 休暇 / 第8条 年次有給休暇`.
 
 ### Embedding model
 
@@ -113,7 +146,6 @@ Vectors from two different models are not comparable.
 
 ## Where to go next
 
-- **Incremental ingestion** — hash each file, re-embed only what changed.
 - **Reranking** — retrieve 20, rerank with a cross-encoder, keep 5. Biggest
   single quality gain once the basics work.
 - **Conversational memory** — rewrite follow-up questions into standalone
