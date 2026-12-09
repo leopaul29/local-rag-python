@@ -1,0 +1,5 @@
+# Copy to eval/questions.jsonl and replace with questions about YOUR documents.
+# sources: any of these strings must appear in a relevant chunk's label or path.
+{"question": "年次有給休暇は何日付与されますか？", "sources": ["第8条"], "answer_contains": ["10日"]}
+{"question": "What is the payment deadline on the March invoice?", "sources": ["invoice-2026-03.pdf"], "answer_contains": ["30 days"]}
+{"question": "What is the office parking fee?", "unanswerable": true}

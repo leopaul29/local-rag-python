@@ -24,6 +24,7 @@ python main.py info                  # inspect what was indexed
 python main.py search "your question"  # retrieval only — debug here first
 python main.py ask "your question"
 python main.py chat
+python main.py eval eval/questions.jsonl  # score against a labelled set
 ```
 
 ## Adding documents
@@ -143,6 +144,48 @@ Diagnose with `search`, not `ask`.
 
 **Any change to `RAG_EMBED_MODEL` or chunking requires a full re-ingest.**
 Vectors from two different models are not comparable.
+
+## Evaluation
+
+Tuning by feel does not tell you whether a change helped or broke three
+other questions. Write 20–50 questions about your own documents, with
+where the answer lives, and score every change against them.
+
+```bash
+cp eval/questions.example.jsonl eval/questions.jsonl   # then edit
+python main.py eval eval/questions.jsonl --verbose      # retrieval only, fast
+python main.py eval eval/questions.jsonl --answers      # also call the LLM
+python main.py eval eval/questions.jsonl --out runs/bge-m3-500.json
+```
+
+One JSON object per line:
+
+| Field | Meaning |
+|---|---|
+| `question` | The question, as a user would ask it |
+| `sources` | Strings matched against a chunk's label or path (`就業規則.pdf`, `第8条`). Any one matching makes the chunk relevant |
+| `answer_contains` | Strings that must all appear in the answer (case-insensitive). Only with `--answers` |
+| `unanswerable` | `true` when the documents do not cover it |
+
+Metrics:
+
+| Metric | What it tells you |
+|---|---|
+| `hit_rate` | Share of answerable questions with a relevant chunk in the top-k |
+| `mrr` | Mean of 1/rank of the first relevant chunk — rewards ranking it first |
+| `rejection_rate` | Share of unanswerable questions where no chunk cleared `RAG_MIN_SCORE` |
+| `answer_accuracy` | Answer contains every `answer_contains` string and is not "not found" |
+| `abstention_rate` | Unanswerable questions the model correctly refused |
+| `citation_rate` | Answers that cite a passage (`[n]`) |
+
+`hit_rate` and `rejection_rate` pull against each other through
+`RAG_MIN_SCORE`: include a few unanswerable questions, or the eval will
+happily push the threshold to zero. `--out` saves the config with the
+scores, so two runs can be compared side by side. Keep the eval set
+outside `documents/`.
+
+`answer_contains` is a string match, not a judge: keep expected strings
+short and factual (`10日`, `30 days`), not full sentences.
 
 ## Where to go next
 
