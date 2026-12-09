@@ -52,6 +52,14 @@ class Config:
     llm_temperature: float = _env_float("RAG_LLM_TEMPERATURE", 0.1)
     request_timeout: int = _env_int("RAG_TIMEOUT", 180)
 
+    # --- Eval judge ----------------------------------------------------------
+    # Empty = reuse the chat model. A model grading its own answers is
+    # lenient with them: point this at a different, ideally larger, model.
+    judge_backend: str = _env("RAG_JUDGE_BACKEND", "")
+    judge_model: str = _env("RAG_JUDGE_MODEL", "")
+    judge_url: str = _env("RAG_JUDGE_URL", "")
+    judge_api_key: str = _env("RAG_JUDGE_API_KEY", "")
+
     # --- Chunking ----------------------------------------------------------
     # Sizes are in CHARACTERS, and character density varies enormously by
     # script: 500 Japanese characters is roughly 400 tokens, while 500 French

@@ -47,6 +47,37 @@ def main() -> None:
             raise AssertionError("case without sources must be rejected")
         except ValueError:
             pass
+    # LLM judge, with a fake chat function
+    assert evaluate.parse_verdict('Sure:\n```json\n{"correct": true, "faithful": false, "reason": "x"}\n```')["faithful"] is False
+    for bad in ("no json here", '{"correct": "yes", "faithful": true}'):
+        try:
+            evaluate.parse_verdict(bad)
+            raise AssertionError(f"must reject {bad!r}")
+        except ValueError:
+            pass
+
+    seen = []
+
+    def fake_chat(messages):
+        seen.append(messages[1]["content"])
+        return '{"correct": true, "faithful": true, "reason": "matches"}'
+
+    judged = evaluate.score_retrieval(case, hits)
+    evaluate.score_answer(case, judged, "10 days [2]")
+    evaluate.judge_answer(fake_chat, case, judged, hits)
+    assert judged.judge_correct and judged.judge_faithful
+    assert "Must mention: 10 days" in seen[0] and "rules.pdf" in seen[0]
+
+    broken = evaluate.score_retrieval(case, hits)
+    evaluate.score_answer(case, broken, "10 days")
+    evaluate.judge_answer(lambda m: "I think it is fine", case, broken, hits)
+    assert broken.judge_correct is None and broken.judge_reason.startswith("judge error")
+
+    evaluate.judge_answer(fake_chat, none_case, noisy, hits)
+    assert noisy.judge_correct is None and len(seen) == 1  # unanswerable: not judged
+
+    s = evaluate.summarize([judged, broken, noisy])
+    assert s["judge_correct_rate"] == 1.0 and s["judge_errors"] == 1, s
     print("ok")
 
 

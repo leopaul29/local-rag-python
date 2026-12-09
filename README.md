@@ -155,6 +155,7 @@ where the answer lives, and score every change against them.
 cp eval/questions.example.jsonl eval/questions.jsonl   # then edit
 python main.py eval eval/questions.jsonl --verbose      # retrieval only, fast
 python main.py eval eval/questions.jsonl --answers      # also call the LLM
+python main.py eval eval/questions.jsonl --judge        # LLM grades the answers
 python main.py eval eval/questions.jsonl --out runs/bge-m3-500.json
 ```
 
@@ -165,6 +166,7 @@ One JSON object per line:
 | `question` | The question, as a user would ask it |
 | `sources` | Strings matched against a chunk's label or path (`就業規則.pdf`, `第8条`). Any one matching makes the chunk relevant |
 | `answer_contains` | Strings that must all appear in the answer (case-insensitive). Only with `--answers` |
+| `expected_answer` | Reference answer for the LLM judge. Optional: without it, the judge grades against `answer_contains` |
 | `unanswerable` | `true` when the documents do not cover it |
 
 Metrics:
@@ -177,6 +179,9 @@ Metrics:
 | `answer_accuracy` | Answer contains every `answer_contains` string and is not "not found" |
 | `abstention_rate` | Unanswerable questions the model correctly refused |
 | `citation_rate` | Answers that cite a passage (`[n]`) |
+| `judge_correct_rate` | `--judge`: answer states the same facts as the reference, whatever the wording |
+| `faithfulness_rate` | `--judge`: every claim is supported by the retrieved passages (catches hallucination) |
+| `judge_errors` | Judge replies that were not valid JSON; left out of the two rates above |
 
 `hit_rate` and `rejection_rate` pull against each other through
 `RAG_MIN_SCORE`: include a few unanswerable questions, or the eval will
@@ -184,8 +189,27 @@ happily push the threshold to zero. `--out` saves the config with the
 scores, so two runs can be compared side by side. Keep the eval set
 outside `documents/`.
 
-`answer_contains` is a string match, not a judge: keep expected strings
-short and factual (`10日`, `30 days`), not full sentences.
+`answer_contains` is a string match: keep expected strings short and
+factual (`10日`, `30 days`), not full sentences. `--judge` handles
+paraphrases and other languages, at the cost of one more LLM call per
+question.
+
+### Judge model
+
+By default the judge is the chat model, run at temperature 0. A model
+grading its own answers is lenient with them, and a 7B model is a weak
+grader. Point the judge at a different, larger model when you can:
+
+```bash
+export RAG_JUDGE_MODEL=qwen2.5:32b          # same server, bigger model
+# or another server entirely:
+export RAG_JUDGE_BACKEND=openai
+export RAG_JUDGE_URL=https://api.example.com/v1/chat/completions
+export RAG_JUDGE_API_KEY=...
+```
+
+A remote judge sends your questions and retrieved passages to that server.
+Spot-check a few verdicts with `--verbose` before trusting the rate.
 
 ## Where to go next
 
