@@ -7,12 +7,13 @@ Usage:
     python main.py ask "your question"
     python main.py chat
     python main.py info
-    python main.py eval eval/questions.jsonl [--answers] [--out run.json]
+    python main.py eval eval/questions.jsonl [--answers] [--judge] [--out run.json]
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import sys
 from datetime import datetime, timezone
@@ -134,7 +135,9 @@ def cmd_eval(config: Config, args: argparse.Namespace) -> int:
 
     cases = evaluate.load_cases(Path(args.cases))
     retriever = _build_retriever(config)
+    args.answers = args.answers or args.judge
     generator = Generator(config) if args.answers else None
+    judge = Generator(_judge_config(config)) if args.judge else None
 
     results = []
     for case in cases:
@@ -142,26 +145,34 @@ def cmd_eval(config: Config, args: argparse.Namespace) -> int:
         result = evaluate.score_retrieval(case, hits)
         if generator:
             evaluate.score_answer(case, result, generator.answer(case.question, hits))
+        if judge:
+            evaluate.judge_answer(judge._chat, case, result, hits)
         results.append(result)
 
         status = "ok  " if result.retrieval_ok else "MISS"
         if result.answer_ok is not None:
             status += " ans:" + ("ok  " if result.answer_ok else "FAIL")
+        if result.judge_correct is not None:
+            status += " judge:" + ("ok  " if result.judge_correct else "FAIL")
+            status += "" if result.judge_faithful else " UNFAITHFUL"
         detail = "unanswerable" if case.unanswerable else f"rank {result.rank or '-'}"
         top = f"{result.top_score:.3f}" if result.top_score is not None else "-"
         print(f"{status}  {detail:<12} top {top}  {case.question[:70]}")
         if not result.retrieval_ok and args.verbose:
             for label in result.labels:
                 print(f"        got: {label}")
+        if result.judge_reason and args.verbose:
+            print(f"        judge: {result.judge_reason}")
 
     summary = evaluate.summarize(results)
-    print("\n" + "\n".join(f"{k:<16}: {v}" for k, v in summary.items()))
+    print("\n" + "\n".join(f"{k:<18}: {v}" for k, v in summary.items()))
 
     if args.out:
         run = {
             "config": {
                 "embed_model": config.embed_model,
                 "llm_model": config.llm_model if args.answers else None,
+                "judge_model": _judge_config(config).llm_model if args.judge else None,
                 "chunk_size": config.chunk_size,
                 "chunk_overlap": config.chunk_overlap,
                 "top_k": args.top_k or config.top_k,
@@ -179,6 +190,19 @@ def cmd_eval(config: Config, args: argparse.Namespace) -> int:
 
 
 # --- Helpers ---------------------------------------------------------------
+
+
+def _judge_config(config: Config) -> Config:
+    """The chat config with the judge's overrides, at temperature 0 so the
+    same answer gets the same grade on every run."""
+    return dataclasses.replace(
+        config,
+        llm_backend=config.judge_backend or config.llm_backend,
+        llm_model=config.judge_model or config.llm_model,
+        llm_url=config.judge_url or config.llm_url,
+        llm_api_key=config.judge_api_key or config.llm_api_key,
+        llm_temperature=0.0,
+    )
 
 
 def _build_retriever(config: Config) -> Retriever:
@@ -227,6 +251,9 @@ def build_parser() -> argparse.ArgumentParser:
     evaluation.add_argument("cases", help="JSONL file of questions")
     evaluation.add_argument(
         "--answers", action="store_true", help="Also generate and score answers (slow)"
+    )
+    evaluation.add_argument(
+        "--judge", action="store_true", help="Grade answers with an LLM (implies --answers)"
     )
     evaluation.add_argument("--top-k", type=int, default=None)
     evaluation.add_argument("--out", help="Save the run as JSON to compare later")
