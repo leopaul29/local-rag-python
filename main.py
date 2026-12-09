@@ -7,11 +7,13 @@ Usage:
     python main.py ask "your question"
     python main.py chat
     python main.py info
+    python main.py eval eval/questions.jsonl [--answers] [--out run.json]
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -126,6 +128,56 @@ def cmd_info(config: Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_eval(config: Config, args: argparse.Namespace) -> int:
+    """Score retrieval (and optionally answers) against a labelled set."""
+    import evaluate
+
+    cases = evaluate.load_cases(Path(args.cases))
+    retriever = _build_retriever(config)
+    generator = Generator(config) if args.answers else None
+
+    results = []
+    for case in cases:
+        hits = retriever.retrieve(case.question, top_k=args.top_k)
+        result = evaluate.score_retrieval(case, hits)
+        if generator:
+            evaluate.score_answer(case, result, generator.answer(case.question, hits))
+        results.append(result)
+
+        status = "ok  " if result.retrieval_ok else "MISS"
+        if result.answer_ok is not None:
+            status += " ans:" + ("ok  " if result.answer_ok else "FAIL")
+        detail = "unanswerable" if case.unanswerable else f"rank {result.rank or '-'}"
+        top = f"{result.top_score:.3f}" if result.top_score is not None else "-"
+        print(f"{status}  {detail:<12} top {top}  {case.question[:70]}")
+        if not result.retrieval_ok and args.verbose:
+            for label in result.labels:
+                print(f"        got: {label}")
+
+    summary = evaluate.summarize(results)
+    print("\n" + "\n".join(f"{k:<16}: {v}" for k, v in summary.items()))
+
+    if args.out:
+        run = {
+            "config": {
+                "embed_model": config.embed_model,
+                "llm_model": config.llm_model if args.answers else None,
+                "chunk_size": config.chunk_size,
+                "chunk_overlap": config.chunk_overlap,
+                "top_k": args.top_k or config.top_k,
+                "min_score": config.min_score,
+                "keyword_boost": config.keyword_boost,
+            },
+            "summary": summary,
+            "results": [vars(r) for r in results],
+        }
+        Path(args.out).write_text(
+            json.dumps(run, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        print(f"\nRun saved to {args.out}")
+    return 0
+
+
 # --- Helpers ---------------------------------------------------------------
 
 
@@ -170,6 +222,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     info = subparsers.add_parser("info", help="Describe the current index")
     info.set_defaults(func=cmd_info)
+
+    evaluation = subparsers.add_parser("eval", help="Score against a labelled set")
+    evaluation.add_argument("cases", help="JSONL file of questions")
+    evaluation.add_argument(
+        "--answers", action="store_true", help="Also generate and score answers (slow)"
+    )
+    evaluation.add_argument("--top-k", type=int, default=None)
+    evaluation.add_argument("--out", help="Save the run as JSON to compare later")
+    evaluation.add_argument(
+        "--verbose", action="store_true", help="Show what was retrieved on a miss"
+    )
+    evaluation.set_defaults(func=cmd_eval)
 
     return parser
 
