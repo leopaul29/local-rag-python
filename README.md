@@ -30,8 +30,8 @@ python main.py eval eval/questions.jsonl  # score against a labelled set
 ## Adding documents
 
 Drop the file in `documents/` and re-run `python main.py ingest`. Always
-pass the **directory**, never a single file — ingest rewrites the whole
-index, so pointing it at one file would discard everything else.
+pass the **directory**, never a single file — any indexed file missing
+from it is treated as deleted and dropped from the index.
 
 Each file is hashed, and only new or modified files are re-embedded.
 Deleted files are dropped from the index automatically. The run reports
@@ -41,9 +41,13 @@ what it did:
 12 file(s) unchanged, 1 to embed, 0 removed
 ```
 
-Everything is re-embedded regardless when the embedding model, chunk size,
-or chunk overlap changes — old vectors are not comparable with new ones.
-Ingest detects this and says so.
+Everything is re-embedded regardless when the embedding model or backend,
+`RAG_PASSAGE_PREFIX`, chunk size or chunk overlap changes — old vectors are
+not comparable with new ones. Ingest detects this and says so. It cannot
+detect a change to the chunker's code: run `ingest --rebuild` after editing
+`chunker.py` or `loaders.py`.
+
+A file that fails to load is skipped and retried on the next run.
 
 ## Configuration
 
@@ -143,7 +147,8 @@ Diagnose with `search`, not `ask`.
 | Fails on names, references, codes | Raise `RAG_KEYWORD_BOOST` |
 
 **Any change to `RAG_EMBED_MODEL` or chunking requires a full re-ingest.**
-Vectors from two different models are not comparable.
+Vectors from two different models are not comparable. `ingest` does it
+for you when a setting changes; use `--rebuild` after a code change.
 
 ## Evaluation
 
