@@ -163,11 +163,3 @@ def load_file(path: Path) -> Iterator[RawDocument]:
     """Read a single file. Raises if the extension is unsupported."""
     yield from LOADERS[path.suffix.lower()](path)
 
-
-def load_directory(directory: Path) -> Iterator[RawDocument]:
-    """Walk a directory recursively and yield every readable document."""
-    for path in iter_document_paths(directory):
-        try:
-            yield from load_file(path)
-        except Exception as exc:  # keep going, one broken file is not fatal
-            print(f"  failed to read {path.name}: {exc}")

@@ -14,16 +14,19 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from chunker import chunk_documents
+import numpy as np
+
+from chunker import Chunk, chunk_documents
 from config import CONFIG, Config
 from embedder import Embedder
 from generator import Generator
-from loaders import load_directory
+from loaders import iter_document_paths, load_file
 from retriever import Retriever
 from store import VectorStore
 
@@ -32,35 +35,71 @@ from store import VectorStore
 
 
 def cmd_ingest(config: Config, args: argparse.Namespace) -> int:
+    """Embed only the files that are new or changed since the last ingest.
+
+    Each file is hashed; its chunks and vectors are kept as long as the hash
+    and the index settings are unchanged. Deleted files are dropped.
+    """
     docs_dir = Path(args.docs) if args.docs else config.docs_dir
     print(f"Reading documents from {docs_dir.resolve()}")
 
-    documents = list(load_directory(docs_dir))
-    if not documents:
+    paths = {p.relative_to(docs_dir).as_posix(): p for p in iter_document_paths(docs_dir)}
+    if not paths:
         print("No readable document found. Supported: .pdf .docx .txt .md")
         return 1
-    print(f"Loaded {len(documents)} document units")
+    hashes = {key: file_hash(path) for key, path in paths.items()}
 
-    chunks = chunk_documents(documents, config.chunk_size, config.chunk_overlap)
-    print(f"Produced {len(chunks)} chunks")
+    settings = index_settings(config)
+    old = _load_reusable_index(config, settings, rebuild=args.rebuild)
+    old_files = old.meta.get("files", {}) if old else {}
+
+    unchanged = {k for k, h in hashes.items() if old_files.get(k) == h}
+    to_embed = sorted(set(hashes) - unchanged)
+    removed = sorted(set(old_files) - set(hashes))
+    print(f"{len(unchanged)} file(s) unchanged, {len(to_embed)} to embed, {len(removed)} removed")
+    if old and not to_embed and not removed:
+        print("Index is up to date.")
+        return 0
+
+    new_chunks: list[Chunk] = []
+    files = {k: hashes[k] for k in unchanged}
+    for key in to_embed:
+        try:
+            chunks = chunk_documents(
+                load_file(paths[key]), config.chunk_size, config.chunk_overlap, key=key
+            )
+        except Exception as exc:  # one broken file is not fatal; retried next run
+            print(f"  failed to read {key}: {exc}")
+            continue
+        new_chunks += chunks
+        files[key] = hashes[key]
+    print(f"Produced {len(new_chunks)} new chunks")
     if args.preview:
-        for chunk in chunks[:3]:
+        for chunk in new_chunks[:3]:
             print(f"\n--- {chunk.label()} ---\n{chunk.text[:400]}...")
         print()
 
-    print(f"Embedding with '{config.embed_model}' ({config.embed_backend})")
-    embedder = Embedder(config)
-    vectors = embedder.embed_documents([c.text for c in chunks])
+    kept = [i for i, c in enumerate(old.chunks) if c.key in unchanged] if old else []
+    chunks = [old.chunks[i] for i in kept] + new_chunks
+    if not chunks:
+        print("No text could be extracted from any document.")
+        return 1
+
+    parts = [old.vectors[kept]] if kept else []
+    if new_chunks:
+        print(f"Embedding with '{config.embed_model}' ({config.embed_backend})")
+        parts.append(Embedder(config).embed_documents([c.text for c in new_chunks]))
+    vectors = np.vstack(parts)
+    for index, chunk in enumerate(chunks):
+        chunk.id = index
 
     meta = {
-        "embed_model": config.embed_model,
-        "embed_backend": config.embed_backend,
-        "chunk_size": config.chunk_size,
-        "chunk_overlap": config.chunk_overlap,
+        **settings,
+        "files": files,
         "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     VectorStore(chunks, vectors, meta).save(config.index_dir)
-    print(f"Index saved to {config.index_dir.resolve()}")
+    print(f"Index saved to {config.index_dir.resolve()} ({len(chunks)} chunks)")
     return 0
 
 
@@ -192,6 +231,44 @@ def cmd_eval(config: Config, args: argparse.Namespace) -> int:
 # --- Helpers ---------------------------------------------------------------
 
 
+def file_hash(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def index_settings(config: Config) -> dict:
+    """Everything that changes the stored vectors. If any of it differs from
+    the index on disk, old vectors are not comparable and must be redone.
+    Chunker code changes are not detected: use --rebuild after editing it."""
+    return {
+        "embed_model": config.embed_model,
+        "embed_backend": config.embed_backend,
+        "passage_prefix": config.passage_prefix,
+        "chunk_size": config.chunk_size,
+        "chunk_overlap": config.chunk_overlap,
+    }
+
+
+def _load_reusable_index(
+    config: Config, settings: dict, rebuild: bool
+) -> VectorStore | None:
+    """The index on disk, if its vectors can be reused; None otherwise."""
+    if rebuild:
+        print("--rebuild: re-embedding everything.")
+        return None
+    try:
+        store = VectorStore.load(config.index_dir)
+    except FileNotFoundError:
+        return None
+    changed = [k for k, v in settings.items() if store.meta.get(k, "") != v]
+    if changed:
+        print(f"Index settings changed ({', '.join(changed)}): re-embedding everything.")
+        return None
+    if "files" not in store.meta:
+        print("Index has no file hashes (built by an older version): re-embedding everything.")
+        return None
+    return store
+
+
 def _judge_config(config: Config) -> Config:
     """The chat config with the judge's overrides, at temperature 0 so the
     same answer gets the same grade on every run."""
@@ -229,6 +306,9 @@ def build_parser() -> argparse.ArgumentParser:
     ingest.add_argument("--docs", help="Documents directory")
     ingest.add_argument(
         "--preview", action="store_true", help="Print the first chunks produced"
+    )
+    ingest.add_argument(
+        "--rebuild", action="store_true", help="Re-embed every file, ignoring the index"
     )
     ingest.set_defaults(func=cmd_ingest)
 
